@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use clap::Parser;
 use crossbeam_channel::{Receiver, Sender};
 use log::{error, info, warn};
 
@@ -22,8 +23,23 @@ use common::{
 };
 use generator::QuoteGenerator;
 
-/// Адрес TCP-сервера по умолчанию.
-const SERVER_ADDR: &str = "0.0.0.0:7878";
+/// Сервер котировок — генерирует и рассылает биржевые данные клиентам.
+#[derive(Parser, Debug)]
+#[command(name = "quote_server")]
+#[command(about = "Сервер котировок — генерирует данные и рассылает по UDP")]
+struct Args {
+    /// Адрес и порт TCP-сервера (например, 0.0.0.0:7878).
+    #[arg(long, default_value = "0.0.0.0:7878")]
+    bind_addr: String,
+
+    /// Интервал генерации котировок (в миллисекундах).
+    #[arg(long, default_value_t = QUOTE_GENERATION_INTERVAL_MS)]
+    generation_interval_ms: u64,
+
+    /// Тайм-аут ожидания PING от клиента (в секундах).
+    #[arg(long, default_value_t = PING_TIMEOUT_SECS)]
+    ping_timeout_secs: u64,
+}
 
 /// Информация об активном клиентском стриме.
 struct ClientStream {
@@ -42,21 +58,38 @@ struct ClientStream {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
+    let args = Args::parse();
+
     // Флаг для корректного завершения всего сервера
     let running = Arc::new(AtomicBool::new(true));
     let running_ctrlc = Arc::clone(&running);
 
-    ctrlc_setup(running_ctrlc);
+    // Обработчик Ctrl+C для корректного завершения
+    if let Err(e) = ctrlc::set_handler(move || {
+        info!("Получен сигнал завершения (Ctrl+C)");
+        running_ctrlc.store(false, Ordering::Relaxed);
+    }) {
+        error!("Не удалось установить обработчик Ctrl+C: {}", e);
+        std::process::exit(1);
+    }
+
+    let generation_interval_ms = args.generation_interval_ms;
+    let ping_timeout_secs = args.ping_timeout_secs;
 
     // Запускаем генератор котировок в отдельном потоке
     let (quote_tx, quote_rx) = crossbeam_channel::unbounded::<StockQuote>();
     let generator_running = Arc::clone(&running);
-    let generator_handle = thread::Builder::new()
+    let generator_handle = match thread::Builder::new()
         .name("quote-generator".to_string())
         .spawn(move || {
-            run_quote_generator(quote_tx, generator_running);
-        })
-        .expect("Не удалось запустить поток генератора котировок");
+            run_quote_generator(quote_tx, generator_running, generation_interval_ms);
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            error!("Не удалось запустить поток генератора котировок: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     // Список активных клиентов (защищённый мьютексом)
     let clients: Arc<Mutex<Vec<ClientStream>>> = Arc::new(Mutex::new(Vec::new()));
@@ -64,46 +97,67 @@ fn main() {
     // Поток-диспетчер: получает котировки от генератора и раздаёт клиентам
     let dispatcher_clients = Arc::clone(&clients);
     let dispatcher_running = Arc::clone(&running);
-    let dispatcher_handle = thread::Builder::new()
+    let dispatcher_handle = match thread::Builder::new()
         .name("dispatcher".to_string())
         .spawn(move || {
             run_dispatcher(quote_rx, dispatcher_clients, dispatcher_running);
-        })
-        .expect("Не удалось запустить поток диспетчера");
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            error!("Не удалось запустить поток диспетчера: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     // Поток мониторинга PING: проверяет тайм-ауты клиентов
     let monitor_clients = Arc::clone(&clients);
     let monitor_running = Arc::clone(&running);
-    let monitor_handle = thread::Builder::new()
+    let monitor_handle = match thread::Builder::new()
         .name("ping-monitor".to_string())
         .spawn(move || {
-            run_ping_monitor(monitor_clients, monitor_running);
-        })
-        .expect("Не удалось запустить поток мониторинга PING");
+            run_ping_monitor(monitor_clients, monitor_running, ping_timeout_secs);
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            error!("Не удалось запустить поток мониторинга PING: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     // Запускаем TCP-сервер
-    let listener = TcpListener::bind(SERVER_ADDR).unwrap_or_else(|e| {
-        error!("Не удалось привязаться к адресу {}: {}", SERVER_ADDR, e);
-        std::process::exit(1);
-    });
-    // Устанавливаем неблокирующий режим для проверки флага остановки
-    listener
-        .set_nonblocking(true)
-        .expect("Не удалось установить неблокирующий режим для TCP-сервера");
+    let bind_addr = &args.bind_addr;
+    let listener = match TcpListener::bind(bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            error!("Не удалось привязаться к адресу {}: {}", bind_addr, e);
+            std::process::exit(1);
+        }
+    };
 
-    info!("Сервер запущен на {}", SERVER_ADDR);
+    // Устанавливаем неблокирующий режим для проверки флага остановки
+    if let Err(e) = listener.set_nonblocking(true) {
+        error!(
+            "Не удалось установить неблокирующий режим для TCP-сервера: {}",
+            e
+        );
+        std::process::exit(1);
+    }
+
+    info!("Сервер запущен на {}", bind_addr);
 
     while running.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, addr)) => {
                 info!("Новое TCP-подключение от {}", addr);
                 let clients = Arc::clone(&clients);
-                thread::Builder::new()
+                if let Err(e) = thread::Builder::new()
                     .name(format!("tcp-handler-{}", addr))
                     .spawn(move || {
                         handle_tcp_client(stream, addr, clients);
                     })
-                    .expect("Не удалось запустить поток обработки TCP-клиента");
+                {
+                    error!("Не удалось запустить поток обработки TCP-клиента {}: {}", addr, e);
+                }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // Нет новых подключений — ждём немного и проверяем снова
@@ -125,51 +179,10 @@ fn main() {
     info!("Сервер остановлен.");
 }
 
-/// Настройка обработчика Ctrl+C.
-fn ctrlc_setup(running: Arc<AtomicBool>) {
-    // Простая обработка через отдельный поток с перехватом сигнала
-    thread::Builder::new()
-        .name("ctrlc-handler".to_string())
-        .spawn(move || {
-            // Ожидаем сигнал через специальный механизм
-            // Для простоты используем стандартный подход
-            let _ = setup_signal_handler(running);
-        })
-        .ok();
-}
-
-/// Устанавливает обработчик сигналов для корректного завершения.
-fn setup_signal_handler(running: Arc<AtomicBool>) {
-    // На Unix используем сигналы напрямую
-    #[cfg(unix)]
-    {
-        use std::sync::mpsc;
-        let (tx, rx) = mpsc::channel();
-        let _ = tx; // предотвращаем warning
-                    // Простой подход: слушаем stdin для команды "quit"
-        let stdin = std::io::stdin();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if stdin.read_line(&mut line).is_ok() {
-                if line.trim().eq_ignore_ascii_case("quit") {
-                    info!("Получена команда завершения");
-                    running.store(false, Ordering::Relaxed);
-                    break;
-                }
-            }
-            if !running.load(Ordering::Relaxed) {
-                break;
-            }
-        }
-        drop(rx);
-    }
-}
-
 /// Генератор котировок: создаёт данные и отправляет в канал.
-fn run_quote_generator(tx: Sender<StockQuote>, running: Arc<AtomicBool>) {
+fn run_quote_generator(tx: Sender<StockQuote>, running: Arc<AtomicBool>, interval_ms: u64) {
     let mut generator = QuoteGenerator::new();
-    let interval = Duration::from_millis(QUOTE_GENERATION_INTERVAL_MS);
+    let interval = Duration::from_millis(interval_ms);
 
     info!(
         "Генератор котировок запущен ({} тикеров)",
@@ -224,14 +237,15 @@ fn run_dispatcher(
 }
 
 /// Монитор PING: проверяет тайм-ауты клиентов и удаляет неактивных.
-fn run_ping_monitor(clients: Arc<Mutex<Vec<ClientStream>>>, running: Arc<AtomicBool>) {
+fn run_ping_monitor(
+    clients: Arc<Mutex<Vec<ClientStream>>>,
+    running: Arc<AtomicBool>,
+    ping_timeout_secs: u64,
+) {
     let check_interval = Duration::from_secs(1);
-    let timeout = Duration::from_secs(PING_TIMEOUT_SECS);
+    let timeout = Duration::from_secs(ping_timeout_secs);
 
-    info!(
-        "Монитор PING запущен (тайм-аут: {} сек.)",
-        PING_TIMEOUT_SECS
-    );
+    info!("Монитор PING запущен (тайм-аут: {} сек.)", ping_timeout_secs);
 
     while running.load(Ordering::Relaxed) {
         thread::sleep(check_interval);
@@ -283,14 +297,20 @@ fn handle_tcp_client(
 ) {
     // Устанавливаем тайм-аут чтения TCP
     if let Err(e) = stream.set_read_timeout(Some(Duration::from_secs(30))) {
-        error!("Не удалось установить тайм-аут чтения для {}: {}", addr, e);
+        error!(
+            "Не удалось установить тайм-аут чтения для {}: {}",
+            addr, e
+        );
         return;
     }
 
-    let reader = BufReader::new(stream.try_clone().unwrap_or_else(|e| {
-        error!("Не удалось клонировать TCP-поток для {}: {}", addr, e);
-        panic!("Критическая ошибка клонирования TCP-потока");
-    }));
+    let reader = match stream.try_clone() {
+        Ok(cloned) => BufReader::new(cloned),
+        Err(e) => {
+            error!("Не удалось клонировать TCP-поток для {}: {}", addr, e);
+            return;
+        }
+    };
 
     for line in reader.lines() {
         let line = match line {
@@ -338,7 +358,8 @@ fn handle_tcp_client(
 
                 // Добавляем клиента в общий список
                 {
-                    let mut clients_guard = clients.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut clients_guard =
+                        clients.lock().unwrap_or_else(|e| e.into_inner());
                     clients_guard.push(client_stream);
                 }
 
@@ -347,12 +368,18 @@ fn handle_tcp_client(
                 let sender_stop = Arc::clone(&stop_flag);
                 let sender_last_ping = Arc::clone(&last_ping);
 
-                thread::Builder::new()
+                if let Err(e) = thread::Builder::new()
                     .name(format!("udp-sender-{}", target))
                     .spawn(move || {
                         run_udp_sender(client_rx, target, sender_stop, sender_last_ping);
                     })
-                    .expect("Не удалось запустить поток UDP-отправки");
+                {
+                    error!(
+                        "Не удалось запустить поток UDP-отправки для {}: {}",
+                        target, e
+                    );
+                    return;
+                }
 
                 // Команда обработана — закрываем TCP-соединение
                 info!("TCP-соединение с {} обработано, стрим запущен", addr);
@@ -361,7 +388,10 @@ fn handle_tcp_client(
             Err(e) => {
                 warn!("Ошибка парсинга команды от {}: {}", addr, e);
                 if let Err(write_err) = writeln!(stream, "{} {}", RESPONSE_ERR, e) {
-                    error!("Не удалось отправить ERR клиенту {}: {}", addr, write_err);
+                    error!(
+                        "Не удалось отправить ERR клиенту {}: {}",
+                        addr, write_err
+                    );
                     return;
                 }
             }
@@ -380,19 +410,25 @@ fn run_udp_sender(
     let socket = match UdpSocket::bind("0.0.0.0:0") {
         Ok(s) => s,
         Err(e) => {
-            error!("Не удалось создать UDP-сокет для клиента {}: {}", target, e);
+            error!(
+                "Не удалось создать UDP-сокет для клиента {}: {}",
+                target, e
+            );
             return;
         }
     };
 
-    let local_addr = socket
-        .local_addr()
-        .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+    let local_addr = match socket.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            error!("Не удалось получить локальный адрес UDP-сокета: {}", e);
+            return;
+        }
+    };
+
     info!(
         "UDP-отправитель запущен: {} → {} (локальный порт: {})",
-        local_addr,
-        target,
-        local_addr.port()
+        local_addr, target, local_addr.port()
     );
 
     // Устанавливаем неблокирующий режим для возможности одновременно
@@ -414,20 +450,16 @@ fn run_udp_sender(
                     *last = Instant::now();
                 }
             }
-
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Нет входящих данных — это нормально
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                // Windows (WSAECONNRESET, os error 10054): клиент ещё не слушает
+                // или уже закрылся. ICMP "port unreachable" вернулся от предыдущего
+                // send_to — безопасно игнорируем и продолжаем отправку.
+            }
             Err(e) => {
-                match e.kind() {
-                    std::io::ErrorKind::WouldBlock => {
-                        // Нет входящих данных — это нормально
-                    }
-                    std::io::ErrorKind::ConnectionReset => {
-                        // Windows (WSAECONNRESET, os error 10054): клиент ещё не слушает
-                        // или уже закрылся.
-                    }
-                    _ => {
-                        warn!("Ошибка приёма UDP от {}: {}", target, e);
-                    }
-                }
+                warn!("Ошибка приёма UDP от {}: {}", target, e);
             }
         }
 

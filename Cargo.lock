@@ -357,8 +357,10 @@ dependencies = [
 name = "quote_server"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "common",
  "crossbeam-channel",
+ "ctrlc",
  "env_logger",
  "log",
  "rand",

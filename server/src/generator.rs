@@ -182,7 +182,7 @@ impl QuoteGenerator {
 
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("Системное время раньше UNIX epoch")
+            .unwrap_or_default()
             .as_millis() as u64;
 
         Some(StockQuote {
