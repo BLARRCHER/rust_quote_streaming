@@ -33,6 +33,12 @@ pub const RESPONSE_OK: &str = "OK";
 /// Префикс ответа сервера при ошибке.
 pub const RESPONSE_ERR: &str = "ERR";
 
+/// Максимально допустимая длина тикера.
+const MAX_TICKER_LEN: usize = 10;
+
+/// Максимально допустимое количество тикеров в одной команде.
+const MAX_TICKERS_PER_COMMAND: usize = 200;
+
 // ─── Структура котировки ───────────────────────────────────────────────────
 
 /// Котировка акции — основная единица данных, передаваемая по UDP.
@@ -64,7 +70,17 @@ impl StockQuote {
     /// Выполняет ручной парсинг для избежания зависимости от serde.
     pub fn from_json(s: &str) -> Option<Self> {
         let ticker = extract_json_string(s, "ticker")?;
+
+        // Валидация: тикер не должен быть пустым или слишком длинным
+        if ticker.is_empty() || ticker.len() > MAX_TICKER_LEN {
+            return None;
+        }
+
         let price = extract_json_number::<f64>(s, "price")?;
+        if !price.is_finite() || price < 0.0 {
+            return None;
+        }
+
         let volume = extract_json_number::<u32>(s, "volume")?;
         let timestamp = extract_json_number::<u64>(s, "timestamp")?;
 
@@ -87,7 +103,7 @@ impl fmt::Display for StockQuote {
         write!(
             f,
             "[{}] {} — ${:.2}, vol: {}, ts: {}",
-            self.timestamp, self.ticker, self.price, self.volume, self.ticker
+            self.timestamp, self.ticker, self.price, self.volume, self.timestamp
         )
     }
 }
@@ -122,20 +138,26 @@ impl StreamCommand {
 
         // Проверяем команду
         if parts[0].to_uppercase() != "STREAM" {
-            return Err(format!("Неизвестная команда: '{}'. Поддерживается: STREAM", parts[0]));
+            return Err(format!(
+                "Неизвестная команда: '{}'. Поддерживается: STREAM",
+                parts[0]
+            ));
         }
 
         // Парсим UDP-адрес
         let udp_part = parts[1];
-        let addr_str = udp_part
-            .strip_prefix("udp://")
-            .ok_or_else(|| format!("Неверный формат адреса: '{}'. Ожидается: udp://<ip>:<port>", udp_part))?;
+        let addr_str = udp_part.strip_prefix("udp://").ok_or_else(|| {
+            format!(
+                "Неверный формат адреса: '{}'. Ожидается: udp://<ip>:<port>",
+                udp_part
+            )
+        })?;
 
         let target_addr: SocketAddr = addr_str
             .parse()
             .map_err(|e| format!("Не удалось распарсить адрес '{}': {}", addr_str, e))?;
 
-        // Парсим список тикеров
+        // Парсим и валидируем список тикеров
         let tickers: Vec<String> = parts[2]
             .split(',')
             .map(|t| t.trim().to_uppercase())
@@ -146,15 +168,41 @@ impl StreamCommand {
             return Err("Список тикеров пуст".to_string());
         }
 
+        if tickers.len() > MAX_TICKERS_PER_COMMAND {
+            return Err(format!(
+                "Слишком много тикеров: {} (максимум {})",
+                tickers.len(),
+                MAX_TICKERS_PER_COMMAND
+            ));
+        }
+
+        // Валидируем каждый тикер: только латинские буквы, не длиннее MAX_TICKER_LEN
+        for ticker in &tickers {
+            if ticker.len() > MAX_TICKER_LEN {
+                return Err(format!(
+                    "Тикер '{}' слишком длинный (максимум {} символов)",
+                    ticker, MAX_TICKER_LEN
+                ));
+            }
+            if !ticker.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(format!(
+                    "Тикер '{}' содержит недопустимые символы (разрешены только латинские буквы)",
+                    ticker
+                ));
+            }
+        }
+
         Ok(StreamCommand {
             target_addr,
             tickers,
         })
     }
+}
 
-    /// Формирует строку команды для отправки по TCP.
-    pub fn to_string(&self) -> String {
-        format!(
+impl fmt::Display for StreamCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
             "STREAM udp://{} {}",
             self.target_addr,
             self.tickers.join(",")
@@ -226,6 +274,17 @@ mod tests {
     }
 
     #[test]
+    fn test_stock_quote_rejects_invalid_data() {
+        // Отрицательная цена
+        let json = r#"{"ticker":"AAPL","price":-10.0,"volume":100,"timestamp":123}"#;
+        assert!(StockQuote::from_json(json).is_none());
+
+        // Пустой тикер
+        let json = r#"{"ticker":"","price":10.0,"volume":100,"timestamp":123}"#;
+        assert!(StockQuote::from_json(json).is_none());
+    }
+
+    #[test]
     fn test_stream_command_parse() {
         let cmd = StreamCommand::parse("STREAM udp://127.0.0.1:34254 AAPL,TSLA")
             .expect("Не удалось распарсить команду");
@@ -241,6 +300,16 @@ mod tests {
     }
 
     #[test]
+    fn test_stream_command_rejects_invalid_tickers() {
+        // Тикер с цифрами
+        assert!(StreamCommand::parse("STREAM udp://127.0.0.1:34254 AAPL123").is_err());
+        // Слишком длинный тикер
+        assert!(
+            StreamCommand::parse("STREAM udp://127.0.0.1:34254 VERYLONGTICKER").is_err()
+        );
+    }
+
+    #[test]
     fn test_stream_command_roundtrip() {
         let cmd = StreamCommand::parse("STREAM udp://127.0.0.1:34254 AAPL,TSLA,GOOGL")
             .expect("Не удалось распарсить команду");
@@ -248,5 +317,19 @@ mod tests {
         let cmd2 = StreamCommand::parse(&s).expect("Не удалось распарсить повторно");
         assert_eq!(cmd.tickers, cmd2.tickers);
         assert_eq!(cmd.target_addr, cmd2.target_addr);
+    }
+
+    #[test]
+    fn test_display_for_stock_quote() {
+        let quote = StockQuote {
+            ticker: "TSLA".to_string(),
+            price: 250.50,
+            volume: 3000,
+            timestamp: 9999999,
+        };
+        let display = format!("{}", quote);
+        assert!(display.contains("TSLA"));
+        assert!(display.contains("250.50"));
+        assert!(display.contains("3000"));
     }
 }
