@@ -239,7 +239,7 @@ mod tests {
     fn test_price_changes_with_random_walk() {
         let mut gen = QuoteGenerator::new();
         let initial = gen.generate_quote("AAPL").unwrap().price;
-        // Генерируем много котировок — цена должна измениться
+        // Генерируем много котировок - цена должна измениться
         for _ in 0..100 {
             gen.generate_quote("AAPL");
         }

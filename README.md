@@ -1,43 +1,58 @@
-# Quote System — система стриминга биржевых котировок
+# Quote System - a stock-quote streaming system
 
-Два приложения для генерации и получения биржевых котировок в реальном времени:
-- **quote_server** — генерирует котировки и рассылает их клиентам по UDP
-- **quote_client** — подключается к серверу и получает котировки
+Two applications for generating and receiving stock quotes in real time:
+- **quote_server** - generates quotes and broadcasts them to clients over UDP
+- **quote_client** - connects to the server and receives quotes
 
-## Структура проекта
+## Project structure
 
 ```
 quote_system/
-├── Cargo.toml
-├── common/             # Общая библиотека (структуры, протокол, константы)
-│   └── src/lib.rs
-├── server/             # Сервер котировок
+├── Cargo.toml              # Workspace
+├── common/                 # Shared library (StockQuote, StreamCommand, constants)
+│   ├── src/lib.rs
+│   └── tests/
+│       └── integration_test.rs
+├── server/                 # quote_server binary crate
 │   └── src/
-│       ├── main.rs     # TCP-сервер, диспетчер, монитор PING
-│       └── generator.rs # Генератор котировок
-├── client/             # Клиент котировок
-│   └── src/main.rs     # TCP-клиент, приём UDP, отправка PING
-├── tickers.txt
+│       ├── main.rs         # TCP server, dispatcher, PING monitor
+│       └── generator.rs    # Quote generator (random walk)
+├── client/                 # quote_client binary crate
+│   └── src/main.rs         # TCP client, UDP receive, PING send
+├── tickers.txt             # Example tickers file
 └── README.md
 ```
 
-## Сборка
+## Build
 
 ```bash
 cargo build --release
 ```
 
-## Запуск
+## Running the tests
 
-### 1. Запуск сервера
+```bash
+cargo test --workspace
+```
+
+## Running
+
+### 1. Start the server
 
 ```bash
 RUST_LOG=info cargo run --release -p quote_server
 ```
 
-Сервер запустится на `0.0.0.0:7878` (TCP).
+Or with parameters:
 
-### 2. Запуск клиента
+```bash
+RUST_LOG=info cargo run --release -p quote_server -- \
+    --bind-addr 0.0.0.0:7878 \
+    --generation-interval-ms 100 \
+    --ping-timeout-secs 5
+```
+
+### 2. Start the client
 
 ```bash
 RUST_LOG=info cargo run --release -p quote_client -- \
@@ -46,60 +61,68 @@ RUST_LOG=info cargo run --release -p quote_client -- \
     --tickers-file tickers.txt
 ```
 
-### Аргументы клиента
+### Server arguments
 
-| Аргумент        | По умолчанию       | Описание                          |
-|-----------------|---------------------|-----------------------------------|
-| `--server-addr` | `127.0.0.1:7878`   | Адрес TCP-сервера                 |
-| `--udp-port`    | `34254`             | Локальный порт для приёма UDP     |
-| `--tickers-file`| `tickers.txt`       | Путь к файлу со списком тикеров   |
+| Argument                   | Default         | Description                               |
+|----------------------------|-----------------|-------------------------------------------|
+| `--bind-addr`              | `0.0.0.0:7878`  | TCP server address and port               |
+| `--generation-interval-ms` | `100`           | Quote generation interval (ms)            |
+| `--ping-timeout-secs`      | `5`             | Timeout for waiting on a client PING (s)  |
 
-## Протокол
+### Client arguments
 
-### Команда STREAM (TCP)
+| Argument         | Default             | Description                       |
+|------------------|---------------------|-----------------------------------|
+| `--server-addr`  | `127.0.0.1:7878`    | TCP server address                |
+| `--udp-port`     | `34254`             | Local port for receiving UDP      |
+| `--tickers-file` | `tickers.txt`       | Path to the file with the ticker list |
+
+## Protocol
+
+### The STREAM command (TCP)
 
 ```
 STREAM udp://<ip>:<port> <TICKER1>,<TICKER2>,...
 ```
 
-Пример: `STREAM udp://127.0.0.1:34254 AAPL,TSLA,GOOGL`
+Example: `STREAM udp://127.0.0.1:34254 AAPL,TSLA,GOOGL`
 
-Ответ сервера:
-- `OK` — стрим запущен
-- `ERR <сообщение>` — ошибка
+Server response:
+- `OK` - the stream has started
+- `ERR <message>` - an error (invalid command, malformed address, etc.)
 
-### Данные котировок (UDP)
+### Quote data (UDP)
 
-JSON-формат:
+JSON format:
 ```json
 {"ticker":"AAPL","price":175.23,"volume":3456,"timestamp":1234567890}
 ```
 
 ### Keep-Alive (UDP)
 
-- Клиент отправляет `PING` каждые 2 секунды на UDP-сокет сервера
-- Если сервер не получает PING в течение 5 секунд, стрим прекращается
+- The client sends `PING` every 2 seconds to the server's UDP socket
+- If the server does not receive a PING within 5 seconds (configurable), the stream is stopped
 
-## Архитектура на уровне потоков
+## Architecture
 
-### Сервер
+### Server (threads)
 
-- **Поток генератора** — создаёт котировки для всех тикеров и отправляет в канал
-- **Поток диспетчера** — получает котировки из канала и раздаёт подписанным клиентам
-- **Поток монитора PING** — проверяет тайм-ауты клиентов
-- **Поток TCP-обработчика** — по одному на каждое входящее TCP-подключение
-- **Поток UDP-отправителя** — по одному на каждого активного клиента
+- **Generator thread** - produces quotes for all 100+ tickers and sends them into a channel
+- **Dispatcher thread** - receives quotes from the channel and distributes them to subscribed clients
+- **PING monitor thread** - checks client timeouts and removes inactive ones
+- **TCP handler thread** - one per incoming TCP connection
+- **UDP sender thread** - one per active client
 
-Для межпоточной коммуникации используется `crossbeam-channel` (mpmc).
+`crossbeam-channel` (mpmc) is used for inter-thread communication.
 
-### Клиент
+### Client (threads)
 
-- **Основной поток** — принимает UDP-данные и выводит котировки
-- **Поток PING** — периодически отправляет PING серверу
+- **Main thread** - receives UDP data and prints quotes to the console
+- **PING thread** - periodically sends PING to the server
 
-## Формат файла тикеров
+## Ticker file format
 
-По одному тикеру на строку. Пустые строки и пробелы игнорируются.
+One ticker per line. Empty lines and whitespace are ignored.
 
 ```
 AAPL

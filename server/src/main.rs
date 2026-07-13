@@ -1,4 +1,4 @@
-//! Quote Server — генератор и стример биржевых котировок.
+//! Quote Server - генератор и стример биржевых котировок.
 //!
 //! Запускает TCP-сервер, принимает команды STREAM от клиентов,
 //! генерирует котировки и рассылает их по UDP.
@@ -22,8 +22,28 @@ use common::{
 };
 use generator::QuoteGenerator;
 
+<<<<<<< Updated upstream
 /// Адрес TCP-сервера по умолчанию.
 const SERVER_ADDR: &str = "0.0.0.0:7878";
+=======
+/// Сервер котировок - генерирует и рассылает биржевые данные клиентам.
+#[derive(Parser, Debug)]
+#[command(name = "quote_server")]
+#[command(about = "Сервер котировок - генерирует данные и рассылает по UDP")]
+struct Args {
+    /// Адрес и порт TCP-сервера (например, 0.0.0.0:7878).
+    #[arg(long, default_value = "0.0.0.0:7878")]
+    bind_addr: String,
+
+    /// Интервал генерации котировок (в миллисекундах).
+    #[arg(long, default_value_t = QUOTE_GENERATION_INTERVAL_MS)]
+    generation_interval_ms: u64,
+
+    /// Тайм-аут ожидания PING от клиента (в секундах).
+    #[arg(long, default_value_t = PING_TIMEOUT_SECS)]
+    ping_timeout_secs: u64,
+}
+>>>>>>> Stashed changes
 
 /// Информация об активном клиентском стриме.
 struct ClientStream {
@@ -106,7 +126,7 @@ fn main() {
                     .expect("Не удалось запустить поток обработки TCP-клиента");
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // Нет новых подключений — ждём немного и проверяем снова
+                // Нет новых подключений - ждём немного и проверяем снова
                 thread::sleep(Duration::from_millis(100));
             }
             Err(e) => {
@@ -180,7 +200,7 @@ fn run_quote_generator(tx: Sender<StockQuote>, running: Arc<AtomicBool>) {
         let quotes = generator.generate_all();
         for quote in quotes {
             if tx.send(quote).is_err() {
-                // Канал закрыт — завершаем генератор
+                // Канал закрыт - завершаем генератор
                 warn!("Канал генератора закрыт, завершаем генерацию");
                 return;
             }
@@ -207,7 +227,7 @@ fn run_dispatcher(
                 for client in clients_guard.iter() {
                     // Отправляем только если клиент подписан на этот тикер
                     if client.tickers.contains(&quote.ticker) {
-                        // Игнорируем ошибку отправки — канал мог быть закрыт
+                        // Игнорируем ошибку отправки - канал мог быть закрыт
                         let _ = client.sender.send(quote.clone());
                     }
                 }
@@ -354,7 +374,7 @@ fn handle_tcp_client(
                     })
                     .expect("Не удалось запустить поток UDP-отправки");
 
-                // Команда обработана — закрываем TCP-соединение
+                // Команда обработана - закрываем TCP-соединение
                 info!("TCP-соединение с {} обработано, стрим запущен", addr);
                 return;
             }
@@ -414,7 +434,18 @@ fn run_udp_sender(
                     *last = Instant::now();
                 }
             }
+<<<<<<< Updated upstream
 
+=======
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Нет входящих данных - это нормально
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                // Windows (WSAECONNRESET, os error 10054): клиент ещё не слушает
+                // или уже закрылся. ICMP "port unreachable" вернулся от предыдущего
+                // send_to - безопасно игнорируем и продолжаем отправку.
+            }
+>>>>>>> Stashed changes
             Err(e) => {
                 match e.kind() {
                     std::io::ErrorKind::WouldBlock => {
@@ -438,7 +469,7 @@ fn run_udp_sender(
                     let data = quote.to_bytes();
                     if let Err(e) = socket.send_to(&data, target) {
                         warn!("Ошибка отправки UDP к {}: {}", target, e);
-                        // Не прерываем — возможно, временная ошибка
+                        // Не прерываем - возможно, временная ошибка
                     }
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,

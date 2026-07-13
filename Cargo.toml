@@ -1,3 +1,11 @@
 [workspace]
 members = ["common", "server", "client"]
 resolver = "2"
+
+# cargo run -p quote_server
+# cargo run -p quote_client
+#
+# Структура:
+#   common/  - общая библиотека (StockQuote, StreamCommand, константы)
+#   server/  - бинарный крейт quote_server
+#   client/  - бинарный крейт quote_client

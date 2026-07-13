@@ -35,7 +35,7 @@ pub const RESPONSE_ERR: &str = "ERR";
 
 // ─── Структура котировки ───────────────────────────────────────────────────
 
-/// Котировка акции — основная единица данных, передаваемая по UDP.
+/// Котировка акции - основная единица данных, передаваемая по UDP.
 #[derive(Debug, Clone)]
 pub struct StockQuote {
     /// Биржевой тикер (например, "AAPL").
@@ -86,8 +86,13 @@ impl fmt::Display for StockQuote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
+<<<<<<< Updated upstream
             "[{}] {} — ${:.2}, vol: {}, ts: {}",
             self.timestamp, self.ticker, self.price, self.volume, self.ticker
+=======
+            "[{}] {} - ${:.2}, vol: {}, ts: {}",
+            self.timestamp, self.ticker, self.price, self.volume, self.timestamp
+>>>>>>> Stashed changes
         )
     }
 }
